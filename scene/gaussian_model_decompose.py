@@ -1622,7 +1622,7 @@ class GaussianModel(nn.Module):
         t_mask = 0
         
         if use_parallel:
-            print("Using parallel decoding with CUDA streams...")
+            print("Using batched decoding (files pre-loaded in parallel)...")
 
         t_total_0 = get_time()
 

@@ -415,12 +415,18 @@ def decoder_gaussian_chunk(mean, scale, Q, file_name='tmp.b', chunk_size=1000_00
 
 def decoder_gaussian_with_stream(mean, scale, Q, file_name, stream=None):
     """
-    Decoder that can run on a specific CUDA stream for parallel execution.
+    Decoder used by the parallel decoding paths.
+
+    `stream` is kept for backward compatibility and ignored. The kernels of the `arithmetic`
+    extension always run on the default CUDA stream, so the PyTorch ops around them must run on
+    that stream too. On another stream their order against the kernels is undefined (e.g. the
+    zero-fill of an output buffer can land after the kernel has written it), which silently
+    corrupts the decoded values when the GPU is shared with other processes.
     """
     assert file_name.endswith('.b')
     assert len(mean.shape) == 1
     assert mean.shape == scale.shape
-    
+
     if not isinstance(Q, torch.Tensor):
         Q = torch.tensor([Q], dtype=mean.dtype, device=mean.device).repeat(mean.shape[0])
 
@@ -432,33 +438,18 @@ def decoder_gaussian_with_stream(mean, scale, Q, file_name, stream=None):
         cnt_np = np.frombuffer(fin.read(len_cnt_bytes), dtype=np.int32).copy()
         byte_stream_np = np.frombuffer(fin.read(), dtype=np.uint8).copy()
 
-    # GPU operations on specified stream
-    if stream is not None:
-        with torch.cuda.stream(stream):
-            min_value = torch.tensor(min_value_np, device="cuda")
-            max_value = torch.tensor(max_value_np, device="cuda")
-            cnt_torch = torch.tensor(cnt_np, device="cuda")
-            byte_stream_torch = torch.tensor(byte_stream_np, device="cuda")
-            
-            lower = arithmetic.calculate_cdf(mean, scale, Q, min_value, max_value)
-            sym_out = arithmetic.arithmetic_decode(
-                lower, byte_stream_torch, cnt_torch, chunk_size_cuda,
-                int(lower.shape[0]), int(lower.shape[1])
-            ).to(mean.device).to(torch.float32)
-            x = (sym_out + min_value) * Q
-    else:
-        min_value = torch.tensor(min_value_np, device="cuda")
-        max_value = torch.tensor(max_value_np, device="cuda")
-        cnt_torch = torch.tensor(cnt_np, device="cuda")
-        byte_stream_torch = torch.tensor(byte_stream_np, device="cuda")
-        
-        lower = arithmetic.calculate_cdf(mean, scale, Q, min_value, max_value)
-        sym_out = arithmetic.arithmetic_decode(
-            lower, byte_stream_torch, cnt_torch, chunk_size_cuda,
-            int(lower.shape[0]), int(lower.shape[1])
-        ).to(mean.device).to(torch.float32)
-        x = (sym_out + min_value) * Q
-    
+    min_value = torch.tensor(min_value_np, device="cuda")
+    max_value = torch.tensor(max_value_np, device="cuda")
+    cnt_torch = torch.tensor(cnt_np, device="cuda")
+    byte_stream_torch = torch.tensor(byte_stream_np, device="cuda")
+
+    lower = arithmetic.calculate_cdf(mean, scale, Q, min_value, max_value)
+    sym_out = arithmetic.arithmetic_decode(
+        lower, byte_stream_torch, cnt_torch, chunk_size_cuda,
+        int(lower.shape[0]), int(lower.shape[1])
+    ).to(mean.device).to(torch.float32)
+    x = (sym_out + min_value) * Q
+
     return x
 
 
@@ -488,55 +479,57 @@ def decoder_gaussian_chunk_with_stream(mean, scale, Q, file_name='tmp.b', chunk_
 
 def parallel_decode_features(decode_args_list, num_streams=5):
     """
-    Decode multiple features in parallel using CUDA streams.
-    
+    Decode multiple features with a thread pool (parallel file I/O).
+
+    All GPU work stays on the default CUDA stream; see decoder_gaussian_with_stream.
+
     Args:
         decode_args_list: List of tuples (mean, scale, Q, file_name, chunk_size)
-        num_streams: Number of CUDA streams to use
-    
+        num_streams: Number of worker threads (name kept for backward compatibility)
+
     Returns:
         List of decoded tensors
     """
     from concurrent.futures import ThreadPoolExecutor
-    
+
     n_tasks = len(decode_args_list)
-    streams = [torch.cuda.Stream() for _ in range(min(num_streams, n_tasks))]
     results = [None] * n_tasks
-    
-    def decode_task(idx, args, stream):
+
+    def decode_task(idx, args):
         mean, scale, Q, file_name, chunk_size = args
-        result = decoder_gaussian_chunk_with_stream(mean, scale, Q, file_name, chunk_size, stream)
+        result = decoder_gaussian_chunk_with_stream(mean, scale, Q, file_name, chunk_size)
         return idx, result
-    
+
     # Use ThreadPoolExecutor for parallel file I/O
     with ThreadPoolExecutor(max_workers=num_streams) as executor:
         futures = []
         for i, args in enumerate(decode_args_list):
-            stream = streams[i % len(streams)]
-            futures.append(executor.submit(decode_task, i, args, stream))
-        
+            futures.append(executor.submit(decode_task, i, args))
+
         for future in futures:
             idx, result = future.result()
             results[idx] = result
-    
-    # Synchronize all streams
-    for stream in streams:
-        stream.synchronize()
-    
+
+    torch.cuda.synchronize()
+
     return results
 
 
 def parallel_decode_all(decode_args_list, num_streams=7):
     """
-    Decode ALL operations in parallel using a 2-phase approach:
-    
+    Decode ALL operations using a 2-phase approach:
+
     Phase 1: Pre-load all files in parallel (I/O bound, use threads)
-    Phase 2: Queue all GPU operations to streams (GPU bound, no thread overhead)
-    
+    Phase 2: Run all GPU operations back to back on the default CUDA stream
+
+    Phase 2 must not use other CUDA streams: the kernels of the `arithmetic` extension always run
+    on the default stream, so PyTorch ops placed on another stream are unordered against them and
+    the decoded values get silently corrupted when the GPU is shared with other processes.
+
     Args:
         decode_args_list: List of tuples (mean, scale, Q, file_name, chunk_size, op_type, op_idx)
-        num_streams: Number of CUDA streams to use
-    
+        num_streams: Unused, kept for backward compatibility
+
     Returns:
         List of decoded tensors in same order as input
     """
@@ -584,54 +577,48 @@ def parallel_decode_all(decode_args_list, num_streams=7):
             path, data = future.result()
             file_cache[path] = data
     
-    # ========== Phase 2: Queue all GPU operations to streams ==========
+    # ========== Phase 2: Run all GPU operations on the default stream ==========
     # Group by task_idx to collect chunks for each task
     task_chunks = {i: [] for i in range(n_tasks)}
     for task_idx, chunk_idx, file_path, mean_slice, scale_slice, Q_slice in file_info_list:
         task_chunks[task_idx].append((chunk_idx, file_path, mean_slice, scale_slice, Q_slice))
-    
-    # Create streams
-    streams = [torch.cuda.Stream() for _ in range(min(num_streams, n_tasks))]
+
     results = [None] * n_tasks
-    
-    # Queue all GPU operations - this is the key: simple stream blocks, no thread overhead
+
     for task_idx in range(n_tasks):
-        stream = streams[task_idx % len(streams)]
         chunks_data = sorted(task_chunks[task_idx], key=lambda x: x[0])  # Sort by chunk_idx
-        
+
         x_c_list = []
-        with torch.cuda.stream(stream):
-            for chunk_idx, file_path, mean_slice, scale_slice, Q_slice in chunks_data:
-                cached = file_cache[file_path]
-                min_value_np, max_value_np, cnt_np, byte_stream_np = cached
-                
-                # Prepare Q tensor if needed
-                if not isinstance(Q_slice, torch.Tensor):
-                    Q_tensor = torch.tensor([Q_slice], dtype=mean_slice.dtype, device=mean_slice.device).repeat(mean_slice.shape[0])
-                else:
-                    Q_tensor = Q_slice
-                
-                # Transfer to GPU and decode
-                min_value = torch.tensor(min_value_np, device="cuda")
-                max_value = torch.tensor(max_value_np, device="cuda")
-                cnt_torch = torch.tensor(cnt_np, device="cuda")
-                byte_stream_torch = torch.tensor(byte_stream_np, device="cuda")
-                
-                lower = arithmetic.calculate_cdf(mean_slice, scale_slice, Q_tensor, min_value, max_value)
-                sym_out = arithmetic.arithmetic_decode(
-                    lower, byte_stream_torch, cnt_torch, chunk_size_cuda,
-                    int(lower.shape[0]), int(lower.shape[1])
-                ).to(mean_slice.device).to(torch.float32)
-                x_c = (sym_out + min_value) * Q_tensor
-                x_c_list.append(x_c)
-        
-        # Concatenate chunks for this task (still on the stream)
+        for chunk_idx, file_path, mean_slice, scale_slice, Q_slice in chunks_data:
+            cached = file_cache[file_path]
+            min_value_np, max_value_np, cnt_np, byte_stream_np = cached
+
+            # Prepare Q tensor if needed
+            if not isinstance(Q_slice, torch.Tensor):
+                Q_tensor = torch.tensor([Q_slice], dtype=mean_slice.dtype, device=mean_slice.device).repeat(mean_slice.shape[0])
+            else:
+                Q_tensor = Q_slice
+
+            # Transfer to GPU and decode
+            min_value = torch.tensor(min_value_np, device="cuda")
+            max_value = torch.tensor(max_value_np, device="cuda")
+            cnt_torch = torch.tensor(cnt_np, device="cuda")
+            byte_stream_torch = torch.tensor(byte_stream_np, device="cuda")
+
+            lower = arithmetic.calculate_cdf(mean_slice, scale_slice, Q_tensor, min_value, max_value)
+            sym_out = arithmetic.arithmetic_decode(
+                lower, byte_stream_torch, cnt_torch, chunk_size_cuda,
+                int(lower.shape[0]), int(lower.shape[1])
+            ).to(mean_slice.device).to(torch.float32)
+            x_c = (sym_out + min_value) * Q_tensor
+            x_c_list.append(x_c)
+
+        # Concatenate chunks for this task
         args = decode_args_list[task_idx]
         mean = args[0]
-        with torch.cuda.stream(stream):
-            results[task_idx] = torch.cat(x_c_list, dim=0).type_as(mean)
-    
-    # ========== Phase 3: Synchronize all streams ==========
+        results[task_idx] = torch.cat(x_c_list, dim=0).type_as(mean)
+
+    # ========== Phase 3: Synchronize ==========
     torch.cuda.synchronize()
     
     return results
